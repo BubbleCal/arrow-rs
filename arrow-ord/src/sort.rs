@@ -157,16 +157,29 @@ pub fn sort_limit(
     take(values, &indices, None)
 }
 
-/// we can only do this if the T is primitive
 #[inline]
-fn sort_unstable_by<T, F>(array: &mut [T], limit: usize, cmp: F)
+fn sort_unstable_by<T, F>(array: &mut [T], limit: usize, check_sorted: bool, mut cmp: F)
 where
     F: FnMut(&T, &T) -> Ordering,
 {
+    // Selection can disrupt an already sorted run, making the prefix more expensive to sort.
     if array.len() == limit {
         array.sort_unstable_by(cmp);
-    } else {
+    } else if limit > 0 && (!check_sorted || !array.is_sorted_by(|a, b| cmp(a, b).is_le())) {
         partial_sort(array, limit, cmp);
+    }
+}
+
+fn valid_sort_limit(
+    limit: Option<usize>,
+    nulls_first: bool,
+    valid_count: usize,
+    null_count: usize,
+) -> usize {
+    match (limit, nulls_first) {
+        (Some(limit), true) => limit.saturating_sub(null_count).min(valid_count),
+        (Some(limit), false) => limit.min(valid_count),
+        (None, _) => valid_count,
     }
 }
 
@@ -377,10 +390,7 @@ fn sort_bytes<T: ByteArrayType>(
         .collect();
 
     // 2. compute the number of non-null entries to partially sort
-    let vlimit = match (limit, options.nulls_first) {
-        (Some(l), true) => l.saturating_sub(nulls.len()).min(valids.len()),
-        _ => valids.len(),
-    };
+    let vlimit = valid_sort_limit(limit, options.nulls_first, valids.len(), nulls.len());
 
     // 3. Comparator: compare prefix, then (when both slices shorter than 4) length, otherwise full slice
     let cmp_bytes = |a: &(u32, u32, u64), b: &(u32, u32, u64)| unsafe {
@@ -405,10 +415,13 @@ fn sort_bytes<T: ByteArrayType>(
     };
 
     // 4. Partially sort according to ascending/descending
+    let check_sorted = !options.nulls_first;
     if !options.descending {
-        sort_unstable_by(&mut valids, vlimit, cmp_bytes);
+        sort_unstable_by(&mut valids, vlimit, check_sorted, cmp_bytes);
     } else {
-        sort_unstable_by(&mut valids, vlimit, |x, y| cmp_bytes(x, y).reverse());
+        sort_unstable_by(&mut valids, vlimit, check_sorted, |x, y| {
+            cmp_bytes(x, y).reverse()
+        });
     }
 
     // 5. Assemble nulls and sorted indices into final output
@@ -439,10 +452,8 @@ fn sort_byte_view<T: ByteViewType>(
     // 1. Build a list of (index, raw_view, length)
     let mut valids: Vec<_>;
     // 2. Compute the number of non-null entries to partially sort
-    let vlimit: usize = match (limit, options.nulls_first) {
-        (Some(l), true) => l.saturating_sub(nulls.len()).min(value_indices.len()),
-        _ => value_indices.len(),
-    };
+    let vlimit = valid_sort_limit(limit, options.nulls_first, value_indices.len(), nulls.len());
+    let check_sorted = !options.nulls_first;
     // 3.a Check if all views are inline (no data buffers)
     if values.data_buffers().is_empty() {
         valids = value_indices
@@ -458,9 +469,11 @@ fn sort_byte_view<T: ByteViewType>(
 
         // Partially sort according to ascending/descending
         if !options.descending {
-            sort_unstable_by(&mut valids, vlimit, cmp_inline);
+            sort_unstable_by(&mut valids, vlimit, check_sorted, cmp_inline);
         } else {
-            sort_unstable_by(&mut valids, vlimit, |x, y| cmp_inline(x, y).reverse());
+            sort_unstable_by(&mut valids, vlimit, check_sorted, |x, y| {
+                cmp_inline(x, y).reverse()
+            });
         }
     } else {
         valids = value_indices
@@ -498,16 +511,18 @@ fn sort_byte_view<T: ByteViewType>(
 
         // 3.b.4 Partially sort according to ascending/descending
         if !options.descending {
-            sort_unstable_by(&mut valids, vlimit, cmp_mixed);
+            sort_unstable_by(&mut valids, vlimit, check_sorted, cmp_mixed);
         } else {
-            sort_unstable_by(&mut valids, vlimit, |x, y| cmp_mixed(x, y).reverse());
+            sort_unstable_by(&mut valids, vlimit, check_sorted, |x, y| {
+                cmp_mixed(x, y).reverse()
+            });
         }
     }
 
     // 5. Assemble nulls and sorted indices into final output
     let total = valids.len() + nulls.len();
     let out_limit = limit.unwrap_or(total).min(total);
-    let mut out = Vec::with_capacity(total);
+    let mut out = Vec::with_capacity(out_limit);
 
     if options.nulls_first {
         // Place null indices first
@@ -630,19 +645,19 @@ fn sort_impl<T: Copy>(
     limit: Option<usize>,
     mut cmp: impl FnMut(T, T) -> Ordering,
 ) -> Vec<u32> {
-    let v_limit = match (limit, options.nulls_first) {
-        (Some(l), true) => l.saturating_sub(nulls.len()).min(valids.len()),
-        _ => valids.len(),
-    };
+    let v_limit = valid_sort_limit(limit, options.nulls_first, valids.len(), nulls.len());
+    let check_sorted = !options.nulls_first;
 
     match options.descending {
-        false => sort_unstable_by(valids, v_limit, |a, b| cmp(a.1, b.1)),
-        true => sort_unstable_by(valids, v_limit, |a, b| cmp(a.1, b.1).reverse()),
+        false => sort_unstable_by(valids, v_limit, check_sorted, |a, b| cmp(a.1, b.1)),
+        true => sort_unstable_by(valids, v_limit, check_sorted, |a, b| {
+            cmp(a.1, b.1).reverse()
+        }),
     }
 
     let len = valids.len() + nulls.len();
     let limit = limit.unwrap_or(len).min(len);
-    let mut out = Vec::with_capacity(len);
+    let mut out = Vec::with_capacity(limit);
     match options.nulls_first {
         true => {
             out.extend_from_slice(&nulls[..nulls.len().min(limit)]);
@@ -1016,7 +1031,7 @@ pub fn lexsort_to_indices(
                 5 => sort_fixed_column::<5>(columns, &mut value_indices, len)?,
                 _ => {
                     let lexicographical_comparator = LexicographicalComparator::try_new(columns)?;
-                    sort_unstable_by(&mut value_indices, len, |a, b| {
+                    sort_unstable_by(&mut value_indices, len, false, |a, b| {
                         lexicographical_comparator.compare(*a, *b)
                     });
                 }
@@ -1042,7 +1057,7 @@ fn sort_fixed_column<const N: usize>(
     len: usize,
 ) -> Result<(), ArrowError> {
     let lexicographical_comparator = FixedLexicographicalComparator::<N>::try_new(columns)?;
-    sort_unstable_by(value_indices, len, |a, b| {
+    sort_unstable_by(value_indices, len, false, |a, b| {
         lexicographical_comparator.compare(*a, *b)
     });
     Ok(())
@@ -1927,6 +1942,136 @@ mod tests {
             Some(2),
             vec![4, 6],
         );
+    }
+
+    #[test]
+    fn test_sort_top_k_null_boundaries() {
+        let inline = vec![
+            Some("before"),
+            None,
+            Some("z"),
+            Some("ab"),
+            None,
+            Some("abc"),
+            Some("after"),
+        ];
+        let mixed = vec![
+            Some("before"),
+            None,
+            Some("z"),
+            Some("alphabet"),
+            None,
+            Some("alphabet-long"),
+            Some("after"),
+        ];
+        let arrays: [ArrayRef; 4] = [
+            Arc::new(Int32Array::from(vec![
+                Some(0),
+                None,
+                Some(3),
+                Some(1),
+                None,
+                Some(2),
+                Some(0),
+            ])),
+            Arc::new(StringArray::from(mixed.clone())),
+            Arc::new(StringViewArray::from(inline)),
+            Arc::new(StringViewArray::from(mixed)),
+        ];
+
+        for array in arrays {
+            let array = array.slice(1, 5);
+            for (descending, nulls_first, full_order) in [
+                (false, false, [2, 4, 1, 0, 3]),
+                (true, false, [1, 4, 2, 0, 3]),
+                (false, true, [0, 3, 2, 4, 1]),
+                (true, true, [0, 3, 1, 4, 2]),
+            ] {
+                let options = Some(SortOptions {
+                    descending,
+                    nulls_first,
+                });
+                let columns = [SortColumn {
+                    values: array.clone(),
+                    options,
+                }];
+                for limit in [
+                    None,
+                    Some(0),
+                    Some(1),
+                    Some(2),
+                    Some(3),
+                    Some(4),
+                    Some(usize::MAX),
+                ] {
+                    let len = limit.unwrap_or(full_order.len()).min(full_order.len());
+                    let expected = UInt32Array::from(full_order[..len].to_vec());
+                    assert_eq!(sort_to_indices(&array, options, limit).unwrap(), expected);
+                    assert_eq!(lexsort_to_indices(&columns, limit).unwrap(), expected);
+                    let sorted = sort_limit(&array, options, limit).unwrap();
+                    assert_eq!(
+                        sorted.as_ref(),
+                        take(&array, &expected, None).unwrap().as_ref()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_sort_top_k_nulls_last_empty_all_nulls_and_ties() {
+        let options = Some(SortOptions {
+            descending: false,
+            nulls_first: false,
+        });
+        for (length, expected) in [(0, vec![]), (5, vec![0, 1])] {
+            let array = Int32Array::new_null(length);
+            let indices = sort_to_indices(&array, options, Some(2)).unwrap();
+            assert_eq!(indices, UInt32Array::from(expected));
+        }
+
+        let array = Int32Array::from(vec![Some(2), None, Some(1), Some(1), Some(1)]);
+        let indices = sort_to_indices(&array, options, Some(2)).unwrap();
+        let values = take(&array, &indices, None).unwrap();
+        assert_eq!(values.as_ref(), &Int32Array::from(vec![1, 1]));
+        assert_ne!(indices.value(0), indices.value(1));
+    }
+
+    #[test]
+    fn test_sort_top_k_output_capacity() {
+        let integers = Int32Array::from_iter_values(0..128);
+        let views = StringViewArray::from(vec!["same"; 128]);
+        let options = Some(SortOptions {
+            descending: false,
+            nulls_first: false,
+        });
+        for array in [&integers as &dyn Array, &views] {
+            let indices = sort_to_indices(array, options, Some(2)).unwrap();
+            assert_eq!(indices.len(), 2);
+            let capacity = indices.values().inner().capacity();
+            assert!(
+                capacity <= 2 * size_of::<u32>(),
+                "{} indices allocated {capacity} bytes",
+                array.data_type()
+            );
+        }
+    }
+
+    #[test]
+    fn test_sort_top_k_late_inversion() {
+        for (descending, last) in [(false, -1), (true, 4)] {
+            let mut values = [0, 1, 2, last];
+            if descending {
+                values[..3].reverse();
+            }
+            let array = Int32Array::from_iter_values(values);
+            let options = Some(SortOptions {
+                descending,
+                nulls_first: false,
+            });
+            let indices = sort_to_indices(&array, options, Some(2)).unwrap();
+            assert_eq!(indices.values().as_ref(), &[3, 0]);
+        }
     }
 
     #[test]
