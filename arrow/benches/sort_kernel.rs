@@ -4,11 +4,11 @@
 
 #[macro_use]
 extern crate criterion;
-use criterion::Criterion;
+use criterion::{BenchmarkId, Criterion};
 
 use std::sync::Arc;
 
-use arrow::compute::{SortColumn, lexsort, sort, sort_to_indices};
+use arrow::compute::{SortColumn, SortOptions, lexsort, sort, sort_to_indices};
 use arrow::datatypes::{Int16Type, Int32Type};
 use arrow::util::bench_util::*;
 use arrow::{array::*, datatypes::Float32Type};
@@ -36,6 +36,55 @@ fn bench_lexsort(array_a: &ArrayRef, array_b: &ArrayRef, limit: Option<usize>) {
 
 fn bench_sort_to_indices(array: &dyn Array, limit: Option<usize>) {
     hint::black_box(sort_to_indices(array, None, limit).unwrap());
+}
+
+fn sort_nulls_last_top_k(c: &mut Criterion) {
+    const ROWS: usize = 4096;
+    const TOP_K: usize = 10;
+    let options = Some(SortOptions {
+        descending: false,
+        nulls_first: false,
+    });
+    let mut group = c.benchmark_group("sort_nulls_last_top_k");
+
+    let random = create_primitive_array::<Int32Type>(ROWS, 0.5);
+    let sorted = sort(&random, options).unwrap();
+    for (order, array) in [("random", &random as &dyn Array), ("sorted", &*sorted)] {
+        group.bench_function(
+            BenchmarkId::new(format!("i32/{order}/nullable"), TOP_K),
+            |b| {
+                b.iter(|| hint::black_box(sort_to_indices(array, options, Some(TOP_K)).unwrap()));
+            },
+        );
+    }
+
+    for (width, validity, null_density, limits) in [
+        (10, "nullable", 0.5, [TOP_K].as_slice()),
+        (24, "nullable", 0.5, [TOP_K].as_slice()),
+        (24, "all_valid", 0.0, [TOP_K, 4000].as_slice()),
+    ] {
+        let random = create_string_array_with_len::<i32>(ROWS, null_density, width);
+        let sorted = sort(&random, options).unwrap();
+        for (order, strings) in [("random", &random), ("sorted", sorted.as_string::<i32>())] {
+            let views: StringViewArray = strings.iter().collect();
+            let arrays = [
+                ("string", strings as &dyn Array),
+                ("string_view", &views as &dyn Array),
+            ];
+            for (data_type, array) in arrays {
+                for &limit in limits {
+                    let id =
+                        BenchmarkId::new(format!("{data_type}_{width}/{order}/{validity}"), limit);
+                    group.bench_function(id, |b| {
+                        b.iter(|| {
+                            hint::black_box(sort_to_indices(array, options, Some(limit)).unwrap())
+                        });
+                    });
+                }
+            }
+        }
+    }
+    group.finish();
 }
 
 fn add_benchmark(c: &mut Criterion) {
@@ -357,5 +406,5 @@ fn add_benchmark(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, add_benchmark);
+criterion_group!(benches, add_benchmark, sort_nulls_last_top_k);
 criterion_main!(benches);
